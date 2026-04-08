@@ -1,0 +1,547 @@
+---
+title: "Vocal Activity Rate Modeling and Structural Equation Models"
+description: "Data preparation, GLMM regression, and piecewise SEM for songbird vocal activity in stubbed vs. clearcut harvest sites."
+date: "2025"
+author: "ILT"
+---
+
+
+```{R Load env}
+library(tidyverse)
+library(glmmTMB)
+library(lme4)
+library(lmerTest)
+library(stringr)
+library(marginaleffects)
+library(ggplot2)
+library(ggeffects)
+library(piecewiseSEM)
+library(multcompView)
+library(patchwork)
+library(sjPlot)
+library(DHARMa)
+library(performance)
+library(car)
+```
+
+
+```{R Explore labels}
+labels <- read_csv("0_Data/detections_distance_estimated.csv")
+
+# Zero-fill: add rows for visits where no species were detected
+filelist <- read_csv("0_Data/recording_filelist.csv") %>%
+  mutate(filename_base = tools::file_path_sans_ext(filename))
+
+labels <- labels %>%
+  mutate(filename_base = tools::file_path_sans_ext(str_remove(filename, "_HawkEars\\.txt$")))
+
+missing_visits <- filelist %>%
+  filter(!filename_base %in% labels$filename_base) %>%
+  mutate(
+    species = "none",
+    latitude = NA,
+    start_time = 0,
+    end_time = 180,
+    confidence = 0,
+    filename = paste0(filename_base, "_HawkEars.txt"),
+    STB = str_extract(filename_base, "(CC|ST)(?=_)"),
+    cutblock = str_extract(filename_base, "^[^-]+-[^-]+"),
+    location = str_extract(filename_base, "^[^_]+"),
+    recording_datetime = as.POSIXct(recording_date),
+    doy = yday(recording_datetime),
+    tod = hour(recording_datetime) + minute(recording_datetime) / 60,
+    file_path = NA,
+    distance_est = NA
+  ) %>%
+  select(any_of(names(labels)))
+
+labels <- bind_rows(labels, missing_visits)
+
+length(unique(labels$filename_base)) == nrow(filelist)
+length(unique(labels$filename_base))
+nrow(filelist)
+
+labels <- labels %>%
+  mutate(STB = str_match(filename, "-\\d+-(CC|ST)_")[, 2]) %>%
+  filter(STB %in% c("CC", "ST"), !is.na(STB))
+head(labels)
+ggplot(
+  labels %>%
+    filter(species %in% c("ALFL", "LISP", "DEJU", "CCSP")) %>%
+    filter(distance_est <= 150),
+  aes(x = fct_infreq(species), fill = STB)
+) +
+  geom_bar() +
+  geom_text(stat = "count", aes(label = after_stat(count)), position = position_stack(vjust = 0.5)) +
+  labs(x = "Species", y = "Total detections") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+ggsave("2_Output/Total_detections_CC_ST_within_150m.png", width = 5, height = 4, dpi = 300)
+```
+
+```{R Pivot table}
+# All unique surveys
+surveys <- labels %>%
+  filter(!is.na(STB)) %>%
+  distinct(location, recording_datetime, cutblock, STB, tod, doy)
+dim(surveys)
+
+length(unique(surveys$location))
+
+# Validated detections only
+valid_detections <- labels %>%
+  filter(species %in% c("ALFL", "LISP", "DEJU")) %>%
+  filter(!is.na(STB), distance_est <= 50) %>%
+  count(location, recording_datetime, species, name = "n")
+
+sum(is.na(valid_detections))
+
+# Pivot and join to scaffold
+species_var <- valid_detections %>%
+  pivot_wider(names_from = species, values_from = n, values_fill = 0) %>%
+  right_join(surveys, by = c("location", "recording_datetime")) %>%
+  mutate(across(c(ALFL, LISP, DEJU), ~ replace_na(., 0)),
+    STB = ifelse(STB == "ST", 1, 0)
+  )
+
+write.csv(species_var, "0_Data/Processed/Vocal_activity_Rate_truncated_50m.csv")
+
+head(species_var)
+```
+
+
+```{R Vocal Activity Rate}
+veg_cover <- read_csv("0_Data/vegetation_covariates.csv")
+
+species_var_covs <- merge(species_var, veg_cover, by = "location")
+sum(is.na(species_var_covs))
+species_var_covs[!complete.cases(species_var_covs), ]
+
+species_var_covs <- species_var_covs %>%
+  mutate(
+    across(c(doy, tod, vol), ~ scale(.)[, 1]),
+    across(shrub:grass_forb, ~ . / 100)
+  )
+
+write_csv(species_var_covs, "0_Data/Processed/VAR_covs_scaled_50m.csv")
+
+species_cols <- c("LISP", "DEJU", "ALFL")
+contingency <- species_var_covs |>
+  group_by(STB) |>
+  summarise(across(all_of(species_cols), sum)) |>
+  tibble::column_to_rownames("STB") |>
+  t()
+
+chi_test <- chisq.test(contingency)
+chi_test
+chi_test$stdres
+```
+
+```{R vegetation cover differences by treatment}
+# Calculate mean vegetation cover differences between stubbed (ST) and clear-cut (CC) sites
+# Using raw (unscaled) vegetation data for interpretable percentages
+
+veg_raw <- read_csv("0_Data/vegetation_covariates.csv")
+head(veg_raw)
+# Extract treatment from location name
+veg_raw <- veg_raw %>%
+  mutate(
+    STB = ifelse(str_detect(location, "-ST$"), "ST", "CC"),
+    cutblock = str_extract(location, "STB-\\d+")
+  )
+
+# Summary statistics by treatment
+veg_summary <- veg_raw %>%
+  group_by(STB) %>%
+  summarise(
+    n = n(),
+    shrub_mean = mean(shrub, na.rm = TRUE),
+    shrub_sd = sd(shrub, na.rm = TRUE),
+    bare_mean = mean(bare, na.rm = TRUE),
+    bare_sd = sd(bare, na.rm = TRUE),
+    leaf_litter_mean = mean(leaf_litter, na.rm = TRUE),
+    leaf_litter_sd = sd(leaf_litter, na.rm = TRUE),
+    forb_mean = mean(forb, na.rm = TRUE),
+    forb_sd = sd(forb, na.rm = TRUE),
+    grass_mean = mean(grass, na.rm = TRUE),
+    grass_forb_mean = mean(grass_forb, na.rm = TRUE),
+    grass_sd = sd(grass, na.rm = TRUE),
+    grass_forb_sd = sd(grass_forb, na.rm = TRUE),
+    vol_mean = mean(vol, na.rm = TRUE),
+    vol_sd = sd(vol, na.rm = TRUE)
+  )
+
+print(veg_summary)
+
+# Mixed-effects models to test for treatment effects while accounting for cutblock pairing
+# Shrub cover
+shrub_mod <- lmer(shrub ~ STB + (1 | cutblock), data = veg_raw)
+summary(shrub_mod)
+
+# Bare ground
+bare_mod <- lmer(bare ~ STB + (1 | cutblock), data = veg_raw)
+summary(bare_mod)
+
+# Leaf litter
+litter_mod <- lmer(leaf_litter ~ STB + (1 | cutblock), data = veg_raw)
+summary(litter_mod)
+
+# Forb cover
+grass_forb_mod <- lmer(grass_forb ~ STB + (1 | cutblock), data = veg_raw)
+summary(grass_forb_mod)
+
+# Grass cover
+grass_mod <- lmer(grass ~ STB + (1 | cutblock), data = veg_raw)
+summary(grass_mod)
+
+# CWD volume
+vol_mod <- lmer(vol ~ STB + (1 | cutblock), data = veg_raw)
+summary(vol_mod)
+
+# Decay class distribution by treatment
+# Cross-tabulation of decay class by STB treatment
+decayclass_table <- table(veg_raw$STB, veg_raw$decayclass)
+print(decayclass_table)
+
+# Chi-square test for independence
+decayclass_chi <- chisq.test(decayclass_table)
+print(decayclass_chi)
+
+# Proportions by treatment
+decayclass_props <- veg_raw %>%
+  group_by(STB, decayclass) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(STB) %>%
+  mutate(
+    total = sum(n),
+    proportion = n / total * 100
+  )
+print(decayclass_props)
+
+# CWD volume by decay class and treatment
+vol_by_decay <- veg_raw %>%
+  group_by(STB, decayclass) %>%
+  summarise(
+    n = n(),
+    vol_mean = mean(vol, na.rm = TRUE),
+    vol_sd = sd(vol, na.rm = TRUE),
+    .groups = "drop"
+  )
+print(vol_by_decay)
+
+# Test interaction: does STB effect on volume differ by decay class?
+vol_decay_mod <- lmer(vol ~ STB * decayclass + (1 | cutblock), data = veg_raw)
+summary(vol_decay_mod)
+
+# Create summary table with means and p-values
+cover_comparison <- tibble(
+  Variable = c("Shrub", "Bare ground", "Leaf litter", "Grass-forb", "CWD volume"),
+  CC_mean = c(
+    veg_summary$shrub_mean[veg_summary$STB == "CC"],
+    veg_summary$bare_mean[veg_summary$STB == "CC"],
+    veg_summary$leaf_litter_mean[veg_summary$STB == "CC"],
+    veg_summary$grass_forb_mean[veg_summary$STB == "CC"],
+    veg_summary$vol_mean[veg_summary$STB == "CC"]
+  ),
+  ST_mean = c(
+    veg_summary$shrub_mean[veg_summary$STB == "ST"],
+    veg_summary$bare_mean[veg_summary$STB == "ST"],
+    veg_summary$leaf_litter_mean[veg_summary$STB == "ST"],
+    veg_summary$grass_forb_mean[veg_summary$STB == "ST"],
+    veg_summary$vol_mean[veg_summary$STB == "ST"]
+  ),
+  p_value = c(
+    summary(shrub_mod)$coefficients["STBST", "Pr(>|t|)"],
+    summary(bare_mod)$coefficients["STBST", "Pr(>|t|)"],
+    summary(litter_mod)$coefficients["STBST", "Pr(>|t|)"],
+    summary(grass_forb_mod)$coefficients["STBST", "Pr(>|t|)"],
+    summary(vol_mod)$coefficients["STBST", "Pr(>|t|)"]
+  )
+) %>%
+  mutate(
+    CC_mean = round(CC_mean, 1),
+    ST_mean = round(ST_mean, 1),
+    p_formatted = case_when(
+      p_value < 0.001 ~ "< 0.001",
+      TRUE ~ sprintf("%.3f", p_value)
+    )
+  )
+
+print(cover_comparison)
+
+# Write summary table
+write_csv(cover_comparison, "2_Output/vegetation_cover_comparison.csv")
+```
+
+```{R covariate distributions}
+# Create histograms for covariate distributions
+# Define variables to plot
+continuous_vars <- c("tod", "doy", "vol", "shrub", "forb", "grass_forb", "leaf_litter", "bare")
+
+# Reshape for faceted plotting
+plot_data_continuous <- species_var_covs %>%
+  select(all_of(continuous_vars)) %>%
+  pivot_longer(cols = everything(), names_to = "variable", values_to = "value")
+
+# Create faceted histogram for continuous variables
+p_continuous <- ggplot(plot_data_continuous, aes(x = value)) +
+  geom_histogram(bins = 20, fill = "steelblue", color = "white", alpha = 0.7) +
+  facet_wrap(~variable, scales = "free", ncol = 3) +
+  labs(
+    title = "Distribution of Covariates",
+    x = "Value",
+    y = "Frequency"
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text = element_text(size = 10, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+# Bar plot for decayclass (categorical)
+p_decayclass <- ggplot(species_var_covs, aes(x = factor(decayclass))) +
+  geom_bar(fill = "steelblue", color = "white", alpha = 0.7) +
+  labs(
+    title = "Distribution of Decay Class",
+    x = "Decay Class",
+    y = "Frequency"
+  ) +
+  theme_minimal() +
+  theme(panel.grid.minor = element_blank())
+
+# Combine plots using patchwork
+library(patchwork)
+combined_plot <- p_continuous / p_decayclass + plot_layout(heights = c(3, 1))
+print(combined_plot)
+
+ggsave("2_Output/Covariate_distributions.png", combined_plot, width = 10, height = 10, dpi = 300)
+```
+
+
+```{R aggregate to location level}
+# Aggregate survey-level data to location-level totals for path analysis.
+# Change the input CSV to the desired distance buffer (50m, 100m, or 500m).
+
+species_var_covs$STB <- as.factor(species_var_covs$STB)
+species_var_covs$cutblock <- as.factor(species_var_covs$cutblock)
+species_var_covs$location <- as.factor(species_var_covs$location)
+
+species_var_covs <- species_var_covs %>%
+  mutate(
+    vol_early = ifelse(decayclass == "early", vol, 0),
+    vol_late = ifelse(decayclass == "late", vol, 0)
+  )
+
+species_var_covs_per_loc <- species_var_covs %>%
+  group_by(location) %>%
+  summarise(
+    LISP_total = sum(LISP, na.rm = TRUE),
+    DEJU_total = sum(DEJU, na.rm = TRUE),
+    ALFL_total = sum(ALFL, na.rm = TRUE),
+    CCSP_total = sum(CCSP, na.rm = TRUE),
+    STB = first(STB),
+    shrub = first(shrub),
+    doy = first(doy),
+    cutblock = first(cutblock),
+    vol = first(vol),
+    decayclass = first(decayclass),
+    forb = first(forb),
+    grass = first(grass),
+    leaf_litter = first(leaf_litter),
+    bare = first(bare),
+    grass_forb = first(grass_forb),
+    vol_early = first(vol_early),
+    vol_late = first(vol_late)
+  )
+
+species_var_covs_per_loc$STB <- as.factor(species_var_covs_per_loc$STB)
+species_var_covs_per_loc$cutblock <- as.factor(species_var_covs_per_loc$cutblock)
+```
+
+```{R piecewise SEM - final models}
+# =============================================================================
+# Piecewise structural equation models (piecewiseSEM)
+# Each species has a specific causal structure based on ecological hypotheses.
+# Models are fit per distance buffer; change the input data above to switch.
+# The models below are the final models reported in the manuscript.
+# =============================================================================
+
+# --- LISP: Lincoln's Sparrow ---
+# Mediators: shrub cover, grass-forb cover
+path_LISP_eco <- psem(
+  lm(shrub ~ STB, data = species_var_covs_per_loc),
+  lm(grass_forb ~ STB + doy, data = species_var_covs_per_loc),
+  glmmTMB(LISP_total ~ STB + shrub + grass_forb + doy + (1 | cutblock),
+    data = species_var_covs_per_loc,
+    family = nbinom2(link = "log"),
+    control = glmmTMBControl(optimizer = optim, optArgs = list(method = "BFGS"))
+  )
+)
+summary(path_LISP_eco)
+saveRDS(path_LISP_eco, "2_Output/Model fits/LISP_500m_eco.rds")
+
+# --- ALFL: Alder Flycatcher ---
+# Mediators: shrub cover
+path_ALFL_eco <- psem(
+  lm(shrub ~ STB, data = species_var_covs_per_loc),
+  glmmTMB(ALFL_total ~ STB + shrub + doy + (1 | cutblock),
+    data = species_var_covs_per_loc, family = nbinom2(link = "log"),
+    control = glmmTMBControl(optimizer = optim, optArgs = list(method = "BFGS"))
+  )
+)
+summary(path_ALFL_eco)
+saveRDS(path_ALFL_eco, "2_Output/Model fits/ALFL_500m_eco.rds")
+
+# --- DEJU: Dark-eyed Junco ---
+# Mediators: leaf litter, early-decay CWD volume, late-decay CWD volume
+path_DEJU_eco <- psem(
+  lm(leaf_litter ~ STB + doy, data = species_var_covs_per_loc),
+  lm(vol_early ~ STB + doy, data = species_var_covs_per_loc),
+  lm(vol_late ~ STB + doy, data = species_var_covs_per_loc),
+  glmmTMB(DEJU_total ~ STB + leaf_litter + vol_late + vol_early + doy + (1 | cutblock),
+    data = species_var_covs_per_loc, family = nbinom2(link = "log"),
+    control = glmmTMBControl(optimizer = optim, optArgs = list(method = "BFGS"))
+  )
+)
+summary(path_DEJU_eco)
+saveRDS(path_DEJU_eco, "2_Output/Model fits/DEJU_50m_eco_vol_stage.rds")
+
+# --- CCSP: Clay-colored Sparrow ---
+# Mediators: shrub cover, grass-forb cover
+path_CCSP_eco <- psem(
+  lm(shrub ~ STB, data = species_var_covs_per_loc),
+  lm(grass_forb ~ STB + doy, data = species_var_covs_per_loc),
+  glmmTMB(CCSP_total ~ STB + shrub + grass_forb + doy + (1 | cutblock),
+    data = species_var_covs_per_loc, family = nbinom2(link = "log"),
+    control = glmmTMBControl(optimizer = optim, optArgs = list(method = "BFGS"))
+  ),
+  grass_forb %~~% shrub
+)
+summary(path_CCSP_eco)
+saveRDS(path_CCSP_eco, "2_Output/Model fits/CCSP_500m_eco.rds")
+```
+
+```{R Model checks}
+# Model diagnostics for the outcome (glmmTMB) component of a psem object.
+# Change the model and index below to check each species.
+check_model <- path_ALFL_eco[[2]]
+
+# =============================================================================
+# 1. CONVERGENCE CHECKS
+# =============================================================================
+
+# Positive definite Hessian (CRITICAL)
+check_model$sdr$pdHess
+# Should return: TRUE
+# If FALSE, model did not converge properly
+
+# Optimizer convergence code
+check_model$fit$convergence
+# Should return: 0
+# Non-zero indicates convergence failure
+
+# Gradient at solution (should be near zero)
+max(abs(check_model$sdr$gradient.fixed))
+# Should be < 0.001
+
+# =============================================================================
+# 2. MODEL SUMMARY
+# =============================================================================
+
+summary(check_model)
+
+# Key components to check:
+# - Dispersion parameter estimate and SE
+# - Random effect variance (cutblock)
+# - Fixed effect estimates and p-values
+
+
+# =============================================================================
+# 3. VARIANCE COMPONENTS
+# =============================================================================
+
+# Extract variance components
+VarCorr(check_model)
+
+# =============================================================================
+# 4. CONFIDENCE INTERVALS
+# =============================================================================
+
+# Wald CIs (fast, assumes asymptotic normality)
+confint(check_model, parm = "beta_")
+
+
+
+# =============================================================================
+# 5. RESIDUAL DIAGNOSTICS (DHARMa)
+# =============================================================================
+
+
+
+# Simulate residuals
+sim_resids <- simulateResiduals(check_model, n = 1000, plot = FALSE)
+
+# Overall diagnostic plots
+plot(sim_resids)
+
+# Left panel: QQ plot (should follow diagonal)
+# Right panel: residuals vs predicted (should be uniform)
+
+# Specific tests
+testDispersion(sim_resids)
+# Tests for over/underdispersion
+# p > 0.05 = dispersion adequately modeled
+
+testZeroInflation(sim_resids)
+# Tests for excess zeros beyond NB distribution
+# p < 0.05 = zero-inflation present
+
+testOutliers(sim_resids)
+# Tests for outliers
+# p < 0.05 = outliers detected
+
+# Residuals vs predictors
+plotResiduals(sim_resids, species_var_covs$shrub)
+plotResiduals(sim_resids, species_var_covs$grass_forb)
+plotResiduals(sim_resids, species_var_covs$doy)
+
+
+# =============================================================================
+# 6. MULTICOLLINEARITY
+# =============================================================================
+
+# VIF for fixed effects
+check_collinearity(check_model)
+
+
+# =============================================================================
+# 7. CONDITION NUMBER (Design Matrix Stability)
+# =============================================================================
+
+X <- model.matrix(~ STB + shrub + grass_forb + doy, data = species_var_covs)
+kappa(X)
+# < 30 = good
+# 30-100 = concerning
+# > 100 = serious identification problems
+
+
+# =============================================================================
+# 8. INFLUENTIAL OBSERVATIONS
+# =============================================================================
+
+# Extract residuals
+resids <- residuals(check_model, type = "pearson")
+
+# Identify potential outliers (|residual| > 3)
+outliers <- which(abs(resids) > 3)
+if (length(outliers) > 0) {
+  cat("Potential outliers at observations:", outliers, "\n")
+  print(species_var_covs[outliers, c("location", "LISP_total", "shrub", "grass_forb", "STB")])
+}
+
+```
