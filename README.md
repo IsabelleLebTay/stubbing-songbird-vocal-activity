@@ -10,7 +10,7 @@ This repository contains the analysis code for evaluating the effects of stub re
 
 ## Data
 
-Data files are archived on Borealis: **[DOI TBD]**
+Data files are archived on Borealis: **<https://doi.org/10.5683/SP3/KCEUFD>**
 
 The deposit contains four files:
 
@@ -102,18 +102,6 @@ Extracts coefficients from fitted piecewiseSEM models, calculates direct, indire
 - **Input:** Fitted `.rds` model objects, scaled covariate data, `vegetation_covariates.csv`
 - **Output:** Decomposition tables, forest plots, marginal effects plots
 - **Dependencies:** piecewiseSEM, glmmTMB, emmeans, ggplot2, patchwork, boot, dplyr
-
-### 7. DAG figures
-
-**`Code/7_DAG_template_methods.R`** (R)
-
-Generates the template DAG (Fig. 2 in manuscript) showing the hypothesized causal structure without data values.
-
-**`Code/8_DAG_species_specific.R`** (R)
-
-Generates species-specific DAGs annotated with fitted pathway coefficients.
-
-- **Dependencies:** ggplot2, dplyr, patchwork
 
 ## Requirements
 
